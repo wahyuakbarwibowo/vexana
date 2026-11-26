@@ -10,8 +10,11 @@ use std::{
 };
 use tauri::{
     ipc::{InvokeBody, Request, Response},
-    State, WebviewWindow,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent,
 };
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 struct Recording(Mutex<Option<(Child, PathBuf)>>);
 
@@ -153,8 +156,62 @@ fn reveal(path: String) -> Result<(), String> {
     sh(script, Path::new(&path)).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Bring the editor forward and tell the UI what to do ("area", "window", "full", "rec", "show").
+fn trigger(app: &AppHandle, cmd: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+    let _ = app.emit("cmd", cmd);
+}
+
+const HOTKEYS: [(Code, &str); 4] = [(Code::Digit1, "area"), (Code::Digit2, "window"), (Code::Digit3, "full"), (Code::Digit5, "rec")];
+
 fn main() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, sc, ev| {
+                    if ev.state() != ShortcutState::Pressed { return; }
+                    if let Some((_, cmd)) = HOTKEYS.iter().find(|(c, _)| *c == sc.key) {
+                        trigger(app, cmd);
+                    }
+                })
+                .build(),
+        )
+        .setup(|app| {
+            for (code, _) in HOTKEYS {
+                // Wayland compositors usually refuse global grabs; bind `vexana` in DE settings instead.
+                let _ = app.global_shortcut().register(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), code));
+            }
+            let item = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
+            let menu = Menu::with_items(app, &[
+                &item("area", "Capture Area\t⌃⇧1")?,
+                &item("window", "Capture Window\t⌃⇧2")?,
+                &item("full", "Capture Full Screen\t⌃⇧3")?,
+                &item("rec", "Record / Stop\t⌃⇧5")?,
+                &PredefinedMenuItem::separator(app)?,
+                &item("show", "Open Editor")?,
+                &item("quit", "Quit Vexana")?,
+            ])?;
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .tooltip("Vexana")
+                .menu(&menu)
+                .on_menu_event(|app, e| match e.id.as_ref() {
+                    "quit" => app.exit(0),
+                    id => trigger(app, id),
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            // Closing the editor keeps the app alive in the tray.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+            }
+        })
         .manage(Recording(Mutex::new(None)))
         .invoke_handler(tauri::generate_handler![capture, record_start, record_stop, save_png, copy_png, reveal])
         .run(tauri::generate_context!())

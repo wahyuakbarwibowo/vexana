@@ -216,6 +216,12 @@ async function save() {
 $('#undo').onclick = undo; $('#redo').onclick = redoOne;
 $('#copy').onclick = copy; $('#save').onclick = save;
 
+// tray menu + global hotkeys
+window.__TAURI__.event.listen('cmd', ({ payload }) => {
+  if (payload === 'rec') $('#rec').click();
+  else if (payload !== 'show') capture(payload);
+});
+
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
   const mod = e.metaKey || e.ctrlKey, key = e.key.toLowerCase();
