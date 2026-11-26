@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Vexana</title>
+<style>
+:root{--bg:#1c1c1e;--panel:#2c2c2e;--line:#3a3a3c;--fg:#f2f2f7;--muted:#8e8e93;--accent:#0a84ff;--rec:#ff3b30}
+@media (prefers-color-scheme: light){:root{--bg:#e5e5ea;--panel:#fff;--line:#d1d1d6;--fg:#1c1c1e;--muted:#6e6e73}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;height:100vh;display:flex;flex-direction:column;background:var(--bg);color:var(--fg);font:13px -apple-system,system-ui,"Segoe UI",sans-serif;user-select:none}
+header{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:8px 10px;background:var(--panel);border-bottom:1px solid var(--line)}
+.sep{width:1px;height:22px;background:var(--line);margin:0 4px}
+.grow{flex:1}
+button,select{font:inherit;color:inherit;background:transparent;border:1px solid var(--line);border-radius:6px;padding:4px 9px;cursor:pointer}
+button:hover{border-color:var(--muted)}
+button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+button.rec{color:var(--rec)}
+button.rec.on{background:var(--rec);border-color:var(--rec);color:#fff}
+.sw{width:20px;height:20px;padding:0;border-radius:50%;border:1px solid var(--line)}
+.sw.on{outline:2px solid var(--fg);outline-offset:2px}
+kbd{font:11px ui-monospace,monospace;opacity:.6;margin-left:3px}
+main{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:16px;overflow:auto}
+canvas{max-width:100%;max-height:100%;box-shadow:0 2px 14px #0007;cursor:crosshair;touch-action:none}
+#empty{color:var(--muted);text-align:center;line-height:1.8}
+footer{padding:5px 10px;font-size:12px;color:var(--muted);border-top:1px solid var(--line);background:var(--panel);min-height:28px;display:flex;gap:8px;align-items:center}
+footer button{padding:1px 7px;font-size:12px}
+#txt{position:fixed;font:bold 18px system-ui,sans-serif;background:#000a;border:1px dashed #fff;outline:none;padding:2px 4px;min-width:160px}
+</style>
+</head>
+<body>
+<header>
+  <button data-cap="area">Area</button>
+  <button data-cap="window">Window</button>
+  <button data-cap="full">Full screen</button>
+  <span class="sep"></span>
+  <button id="rec" class="rec">● Record</button>
+  <label><input type="checkbox" id="mic"> Mic</label>
+  <span class="sep"></span>
+  <span id="tools"></span>
+  <span class="sep"></span>
+  <span id="colors"></span>
+  <select id="width" title="Stroke">
+    <option value="2">Thin</option><option value="4" selected>Medium</option><option value="6">Thick</option>
+  </select>
+  <span class="sep"></span>
+  <button id="undo" title="Undo ⌘Z">↶</button>
+  <button id="redo" title="Redo ⇧⌘Z">↷</button>
+  <span class="grow"></span>
+  <button id="copy" title="⌘C">Copy</button>
+  <button id="save" class="on" title="⌘S">Save</button>
+</header>
+<main>
+  <div id="empty">Capture something to start<br><small>Tools: R rect · O ellipse · A arrow · T text · H highlight · B blur · N step</small></div>
+  <canvas id="cv" hidden></canvas>
+</main>
+<footer><span id="status"></span><button id="show" hidden>Show in folder</button></footer>
+<input id="txt" hidden>
+
+<script>
+const { invoke } = window.__TAURI__.core;
+const $ = s => document.querySelector(s);
+const cv = $('#cv'), ctx = cv.getContext('2d');
+const tmp = document.createElement('canvas'), tctx = tmp.getContext('2d');
+const COLORS = ['#ff3b30', '#ffcc00', '#34c759', '#0a84ff', '#ffffff', '#000000'];
+const TOOLS = { r: ['rect', 'Rect'], o: ['ellipse', 'Ellipse'], a: ['arrow', 'Arrow'], t: ['text', 'Text'], h: ['highlight', 'Highlight'], b: ['blur', 'Blur'], n: ['step', 'Step'] };
+const LIGHT = new Set(['#ffcc00', '#ffffff']);
+
+let img = null, shapes = [], redo = [], cur = null, recording = false, lastPath = '';
+let tool = 'rect', color = COLORS[0];
+const width = () => +$('#width').value;
+const k = () => cv.width / cv.clientWidth; // screen px -> image px
+
+// --- toolbar ---
+for (const [key, [id, label]] of Object.entries(TOOLS))
+  $('#tools').insertAdjacentHTML('beforeend', `<button data-tool="${id}">${label}<kbd>${key.toUpperCase()}</kbd></button> `);
+for (const c of COLORS)
+  $('#colors').insertAdjacentHTML('beforeend', `<button class="sw" data-color="${c}" style="background:${c}" title="${c}"></button> `);
+const sync = () => {
+  document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === tool));
+  document.querySelectorAll('[data-color]').forEach(b => b.classList.toggle('on', b.dataset.color === color));
+};
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.tool) tool = b.dataset.tool;
+  if (b.dataset.color) color = b.dataset.color;
+  if (b.dataset.cap) capture(b.dataset.cap);
+  sync();
+});
+sync();
+
+function status(msg, path = '') {
+  $('#status').textContent = msg; lastPath = path; $('#show').hidden = !path;
+}
+$('#show').onclick = () => invoke('reveal', { path: lastPath });
+
+// --- capture / record ---
+async function capture(mode) {
+  try {
+    const buf = await invoke('capture', { mode });
+    img = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
+    cv.width = img.width; cv.height = img.height;
+    shapes = []; redo = [];
+    cv.hidden = false; $('#empty').hidden = true;
+    draw(); status(`${img.width}×${img.height}`);
+  } catch (e) { status(String(e)); }
+}
+
+$('#rec').onclick = async () => {
+  try {
+    if (!recording) { await invoke('record_start', { mic: $('#mic').checked }); status('Recording… click Stop to finish'); }
+    else { const p = await invoke('record_stop'); status('Saved ' + p, p); }
+    recording = !recording;
+    $('#rec').classList.toggle('on', recording);
+    $('#rec').textContent = recording ? '■ Stop' : '● Record';
+  } catch (e) { status(String(e)); }
+};
+
+// --- drawing ---
+function draw() {
+  if (!img) return;
+  ctx.drawImage(img, 0, 0);
+  for (const s of cur ? [...shapes, cur] : shapes) paint(s);
+}
+
+function paint(s) {
+  ctx.save();
+  ctx.strokeStyle = ctx.fillStyle = s.c;
+  ctx.lineWidth = s.w; ctx.lineCap = ctx.lineJoin = 'round';
+  const x = Math.min(s.x1, s.x2), y = Math.min(s.y1, s.y2), w = Math.abs(s.x2 - s.x1), h = Math.abs(s.y2 - s.y1);
+  switch (s.t) {
+    case 'rect': ctx.strokeRect(x, y, w, h); break;
+    case 'ellipse': ctx.beginPath(); ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2); ctx.stroke(); break;
+    case 'highlight': ctx.globalAlpha = 0.35; ctx.fillRect(x, y, w, h); break;
+    case 'arrow': {
+      const a = Math.atan2(s.y2 - s.y1, s.x2 - s.x1), L = s.w * 4;
+      ctx.beginPath();
+      ctx.moveTo(s.x1, s.y1); ctx.lineTo(s.x2, s.y2);
+      ctx.moveTo(s.x2 - L * Math.cos(a - 0.5), s.y2 - L * Math.sin(a - 0.5));
+      ctx.lineTo(s.x2, s.y2);
+      ctx.lineTo(s.x2 - L * Math.cos(a + 0.5), s.y2 - L * Math.sin(a + 0.5));
+      ctx.stroke(); break;
+    }
+    case 'blur': { // pixelate from the original image
+      if (w < 1 || h < 1) break;
+      const p = Math.max(6, s.w * 3), tw = Math.max(1, Math.round(w / p)), th = Math.max(1, Math.round(h / p));
+      tmp.width = tw; tmp.height = th;
+      tctx.drawImage(img, x, y, w, h, 0, 0, tw, th);
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(tmp, 0, 0, tw, th, x, y, w, h); break;
+    }
+    case 'text':
+      ctx.font = `bold ${s.size}px -apple-system,system-ui,sans-serif`;
+      ctx.textBaseline = 'top';
+      ctx.strokeStyle = LIGHT.has(s.c) ? '#000' : '#fff'; ctx.lineWidth = s.size / 6;
+      ctx.strokeText(s.text, s.x1, s.y1); ctx.fillText(s.text, s.x1, s.y1); break;
+    case 'step': {
+      const r = s.w * 3.5;
+      ctx.beginPath(); ctx.arc(s.x1, s.y1, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = LIGHT.has(s.c) ? '#000' : '#fff';
+      ctx.font = `bold ${r * 1.1}px -apple-system,system-ui,sans-serif`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(s.n, s.x1, s.y1 + r * 0.05); break;
+    }
+  }
+  ctx.restore();
+}
+
+function push(s) { shapes.push(s); redo = []; draw(); }
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return [(e.clientX - r.left) * cv.width / r.width, (e.clientY - r.top) * cv.height / r.height];
+}
+
+cv.addEventListener('pointerdown', e => {
+  if (!img) return;
+  e.preventDefault();
+  const [x, y] = pos(e), w = width() * k();
+  if (tool === 'text') return openText(e, x, y);
+  if (tool === 'step') return push({ t: 'step', c: color, w, x1: x, y1: y, n: shapes.filter(s => s.t === 'step').length + 1 });
+  cur = { t: tool, c: color, w, x1: x, y1: y, x2: x, y2: y };
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => { if (cur) { [cur.x2, cur.y2] = pos(e); draw(); } });
+cv.addEventListener('pointerup', () => {
+  if (cur && (Math.abs(cur.x2 - cur.x1) > 3 || Math.abs(cur.y2 - cur.y1) > 3)) shapes.push(cur), redo = [];
+  cur = null; draw();
+});
+
+function openText(e, x, y) {
+  const inp = $('#txt'), size = (12 + width() * 2) * k();
+  Object.assign(inp.style, { left: e.clientX + 'px', top: e.clientY + 'px', color });
+  inp.value = ''; inp.hidden = false;
+  setTimeout(() => inp.focus());
+  inp.onkeydown = ev => {
+    ev.stopPropagation();
+    if (ev.key === 'Enter' && inp.value) push({ t: 'text', c: color, w: 0, size, x1: x, y1: y, text: inp.value });
+    if (ev.key === 'Enter' || ev.key === 'Escape') inp.hidden = true;
+  };
+  inp.onblur = () => { inp.hidden = true; };
+}
+
+// --- history / export ---
+function undo() { if (shapes.length) { redo.push(shapes.pop()); draw(); } }
+function redoOne() { if (redo.length) { shapes.push(redo.pop()); draw(); } }
+const png = () => new Promise(r => cv.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/png'));
+
+async function copy() {
+  if (!img) return;
+  try { await invoke('copy_png', await png()); status('Copied to clipboard'); } catch (e) { status(String(e)); }
+}
+async function save() {
+  if (!img) return;
+  try { const p = await invoke('save_png', await png()); status('Saved ' + p, p); } catch (e) { status(String(e)); }
+}
+$('#undo').onclick = undo; $('#redo').onclick = redoOne;
+$('#copy').onclick = copy; $('#save').onclick = save;
+
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  const mod = e.metaKey || e.ctrlKey, key = e.key.toLowerCase();
+  if (mod && key === 'z') { e.preventDefault(); e.shiftKey ? redoOne() : undo(); }
+  else if (mod && key === 'c') { e.preventDefault(); copy(); }
+  else if (mod && key === 's') { e.preventDefault(); save(); }
+  else if (!mod && TOOLS[key]) { tool = TOOLS[key][0]; sync(); }
+});
+</script>
+</body>
+</html>
