@@ -92,23 +92,44 @@ async fn capture(window: WebviewWindow, mode: String) -> Result<Response, String
     Ok(Response::new(bytes))
 }
 
+/// `area`: record a region. On macOS the UI passes `rect` ("x,y,w,h" in points);
+/// on Linux the region is picked here with slurp/slop.
 #[tauri::command]
-fn record_start(rec: State<'_, Recording>, mic: bool) -> Result<(), String> {
-    let mut slot = rec.0.lock().unwrap();
-    if slot.is_some() {
+async fn record_start(window: WebviewWindow, rec: State<'_, Recording>, mic: bool, area: bool, rect: Option<String>) -> Result<(), String> {
+    if rec.0.lock().unwrap().is_some() {
         return Err("Already recording".into());
     }
+    let rect = rect.unwrap_or_default();
+    if !rect.chars().all(|c| c.is_ascii_digit() || c == ',') {
+        return Err("Bad rect".into());
+    }
     let (script, ext) = if cfg!(target_os = "macos") {
-        (format!("exec screencapture -v -k {} \"$1\"", if mic { "-g" } else { "" }), "mov")
+        (format!("exec screencapture -v -k {} ${{2:+-R\"$2\"}} \"$1\"", if mic { "-g" } else { "" }), "mov")
     } else if wayland() {
-        (pick(&[("wf-recorder", format!("exec wf-recorder {} -f \"$1\"", if mic { "-a" } else { "" }))])?, "mp4")
+        let geo = if area { r#"-g "$(slurp)""# } else { "" };
+        (pick(&[("wf-recorder", format!("exec wf-recorder {geo} {} -f \"$1\"", if mic { "-a" } else { "" }))])?, "mp4")
     } else {
         let audio = if mic { "-f pulse -i default" } else { "" };
-        (pick(&[("ffmpeg", format!("exec ffmpeg -y -f x11grab -i \"$DISPLAY\" {audio} -pix_fmt yuv420p \"$1\""))])?, "mp4")
+        // slop prints the ffmpeg args itself; $G is word-split on purpose.
+        let (bin, grab) = if area {
+            ("slop", r#"G=$(slop -f "-video_size %wx%h -i $DISPLAY+%x,%y") || exit 1; "#)
+        } else {
+            ("ffmpeg", r#"G="-i $DISPLAY"; "#)
+        };
+        (pick(&[(bin, format!("{grab}exec ffmpeg -y -f x11grab $G {audio} -vf 'crop=trunc(iw/2)*2:trunc(ih/2)*2' -pix_fmt yuv420p \"$1\""))])?, "mp4")
     };
     let file = out_dir()?.join(format!("vexana-{}.{ext}", stamp()));
-    let child = sh(&script, &file).stdin(Stdio::null()).spawn().map_err(|e| e.to_string())?;
-    *slot = Some((child, file));
+    window.hide().map_err(|e| e.to_string())?;
+    thread::sleep(Duration::from_millis(250));
+    let child = sh(&script, &file).arg(&rect).stdin(Stdio::null()).spawn();
+    let child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = window.show();
+            return Err(e.to_string());
+        }
+    };
+    *rec.0.lock().unwrap() = Some((child, file));
     Ok(())
 }
 
@@ -118,6 +139,9 @@ fn record_stop(rec: State<'_, Recording>) -> Result<String, String> {
     // SIGINT lets screencapture/ffmpeg/wf-recorder finalize the file.
     Command::new("kill").args(["-INT", &child.id().to_string()]).status().map_err(|e| e.to_string())?;
     child.wait().map_err(|e| e.to_string())?;
+    if !file.exists() {
+        return Err("Recording failed or was cancelled".into());
+    }
     Ok(file.display().to_string())
 }
 

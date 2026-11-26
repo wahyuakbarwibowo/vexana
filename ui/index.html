@@ -35,6 +35,7 @@ footer button{padding:1px 7px;font-size:12px}
   <button data-cap="full">Full screen</button>
   <span class="sep"></span>
   <button id="rec" class="rec">● Record</button>
+  <select id="recmode" title="Record what"><option value="full">Full</option><option value="area">Area</option></select>
   <label><input type="checkbox" id="mic"> Mic</label>
   <span class="sep"></span>
   <span id="tools"></span>
@@ -51,7 +52,7 @@ footer button{padding:1px 7px;font-size:12px}
   <button id="save" class="on" title="⌘S">Save</button>
 </header>
 <main>
-  <div id="empty">Capture something to start<br><small>Tools: R rect · O ellipse · A arrow · T text · H highlight · B blur · N step</small></div>
+  <div id="empty">Capture something to start<br><small>Tools: R rect · O ellipse · A arrow · T text · H highlight · B blur · N step · C crop</small></div>
   <canvas id="cv" hidden></canvas>
 </main>
 <footer><span id="status"></span><button id="show" hidden>Show in folder</button></footer>
@@ -63,10 +64,13 @@ const $ = s => document.querySelector(s);
 const cv = $('#cv'), ctx = cv.getContext('2d');
 const tmp = document.createElement('canvas'), tctx = tmp.getContext('2d');
 const COLORS = ['#ff3b30', '#ffcc00', '#34c759', '#0a84ff', '#ffffff', '#000000'];
-const TOOLS = { r: ['rect', 'Rect'], o: ['ellipse', 'Ellipse'], a: ['arrow', 'Arrow'], t: ['text', 'Text'], h: ['highlight', 'Highlight'], b: ['blur', 'Blur'], n: ['step', 'Step'] };
+const TOOLS = { r: ['rect', 'Rect'], o: ['ellipse', 'Ellipse'], a: ['arrow', 'Arrow'], t: ['text', 'Text'], h: ['highlight', 'Highlight'], b: ['blur', 'Blur'], n: ['step', 'Step'], c: ['crop', 'Crop'] };
+const MAC = navigator.userAgent.includes('Mac');
 const LIGHT = new Set(['#ffcc00', '#ffffff']);
 
 let img = null, shapes = [], redo = [], cur = null, recording = false, lastPath = '';
+let crops = [];        // {img, shapes} before each crop, for undo
+let picking = false;   // macOS: next drag picks the record area
 let tool = 'rect', color = COLORS[0];
 const width = () => +$('#width').value;
 const k = () => cv.width / cv.clientWidth; // screen px -> image px
@@ -99,21 +103,37 @@ async function capture(mode) {
   try {
     const buf = await invoke('capture', { mode });
     img = await createImageBitmap(new Blob([buf], { type: 'image/png' }));
-    cv.width = img.width; cv.height = img.height;
-    shapes = []; redo = [];
+    shapes = []; redo = []; crops = [];
+    setImage(img);
     cv.hidden = false; $('#empty').hidden = true;
-    draw(); status(`${img.width}×${img.height}`);
+    status(`${img.width}×${img.height}`);
   } catch (e) { status(String(e)); }
 }
+function setImage(b) { img = b; cv.width = b.width; cv.height = b.height; draw(); }
 
-$('#rec').onclick = async () => {
+function setRecording(on) {
+  recording = on;
+  $('#rec').classList.toggle('on', on);
+  $('#rec').textContent = on ? '■ Stop' : '● Record';
+}
+async function startRecord(rect = null) {
   try {
-    if (!recording) { await invoke('record_start', { mic: $('#mic').checked }); status('Recording… click Stop to finish'); }
-    else { const p = await invoke('record_stop'); status('Saved ' + p, p); }
-    recording = !recording;
-    $('#rec').classList.toggle('on', recording);
-    $('#rec').textContent = recording ? '■ Stop' : '● Record';
+    await invoke('record_start', { mic: $('#mic').checked, area: $('#recmode').value === 'area', rect });
+    setRecording(true); status('Recording… stop with ⌃⇧5 or the tray menu');
   } catch (e) { status(String(e)); }
+}
+$('#rec').onclick = async () => {
+  if (recording) {
+    try { const p = await invoke('record_stop'); status('Saved ' + p, p); } catch (e) { status(String(e)); }
+    return setRecording(false);
+  }
+  if (MAC && $('#recmode').value === 'area') {
+    // ponytail: main display only; rect is mapped from the full-screen shot via screen.width.
+    await capture('full');
+    if (img) { picking = true; status('Drag the area to record (Esc to cancel)'); }
+    return;
+  }
+  startRecord();
 };
 
 // --- drawing ---
@@ -132,6 +152,12 @@ function paint(s) {
     case 'rect': ctx.strokeRect(x, y, w, h); break;
     case 'ellipse': ctx.beginPath(); ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2); ctx.stroke(); break;
     case 'highlight': ctx.globalAlpha = 0.35; ctx.fillRect(x, y, w, h); break;
+    case 'sel': // crop / record-area selection, not saved
+      ctx.fillStyle = '#0008';
+      ctx.fillRect(0, 0, cv.width, y); ctx.fillRect(0, y + h, cv.width, cv.height - y - h);
+      ctx.fillRect(0, y, x, h); ctx.fillRect(x + w, y, cv.width - x - w, h);
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = Math.max(1, k()); ctx.setLineDash([6 * k(), 4 * k()]);
+      ctx.strokeRect(x, y, w, h); break;
     case 'arrow': {
       const a = Math.atan2(s.y2 - s.y1, s.x2 - s.x1), L = s.w * 4;
       ctx.beginPath();
@@ -176,16 +202,33 @@ cv.addEventListener('pointerdown', e => {
   if (!img) return;
   e.preventDefault();
   const [x, y] = pos(e), w = width() * k();
-  if (tool === 'text') return openText(e, x, y);
-  if (tool === 'step') return push({ t: 'step', c: color, w, x1: x, y1: y, n: shapes.filter(s => s.t === 'step').length + 1 });
-  cur = { t: tool, c: color, w, x1: x, y1: y, x2: x, y2: y };
+  const sel = picking || tool === 'crop';
+  if (!sel && tool === 'text') return openText(e, x, y);
+  if (!sel && tool === 'step') return push({ t: 'step', c: color, w, x1: x, y1: y, n: shapes.filter(s => s.t === 'step').length + 1 });
+  cur = { t: sel ? 'sel' : tool, c: color, w, x1: x, y1: y, x2: x, y2: y };
   cv.setPointerCapture(e.pointerId);
 });
 cv.addEventListener('pointermove', e => { if (cur) { [cur.x2, cur.y2] = pos(e); draw(); } });
 cv.addEventListener('pointerup', () => {
-  if (cur && (Math.abs(cur.x2 - cur.x1) > 3 || Math.abs(cur.y2 - cur.y1) > 3)) shapes.push(cur), redo = [];
-  cur = null; draw();
+  const s = cur; cur = null;
+  if (!s || (Math.abs(s.x2 - s.x1) <= 3 && Math.abs(s.y2 - s.y1) <= 3)) return draw();
+  const r = { x: Math.round(Math.min(s.x1, s.x2)), y: Math.round(Math.min(s.y1, s.y2)), w: Math.round(Math.abs(s.x2 - s.x1)), h: Math.round(Math.abs(s.y2 - s.y1)) };
+  if (s.t !== 'sel') { shapes.push(s); redo = []; return draw(); }
+  draw();
+  if (picking) {
+    picking = false;
+    const p = img.width / screen.width; // image px per screen point
+    return startRecord([r.x, r.y, r.w, r.h].map(v => Math.round(v / p)).join(','));
+  }
+  crop(r);
 });
+
+async function crop(r) {
+  crops.push({ img, shapes }); // annotations are baked into the cropped image
+  setImage(await createImageBitmap(cv, r.x, r.y, r.w, r.h));
+  shapes = []; redo = [];
+  status(`Cropped to ${r.w}×${r.h}`);
+}
 
 function openText(e, x, y) {
   const inp = $('#txt'), size = (12 + width() * 2) * k();
@@ -201,7 +244,10 @@ function openText(e, x, y) {
 }
 
 // --- history / export ---
-function undo() { if (shapes.length) { redo.push(shapes.pop()); draw(); } }
+function undo() {
+  if (shapes.length) { redo.push(shapes.pop()); draw(); }
+  else if (crops.length) { const c = crops.pop(); shapes = c.shapes; redo = []; setImage(c.img); }
+}
 function redoOne() { if (redo.length) { shapes.push(redo.pop()); draw(); } }
 const png = () => new Promise(r => cv.toBlob(b => b.arrayBuffer().then(a => r(new Uint8Array(a))), 'image/png'));
 
@@ -224,6 +270,7 @@ window.__TAURI__.event.listen('cmd', ({ payload }) => {
 
 document.addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+  if (e.key === 'Escape' && picking) { picking = false; cur = null; draw(); return status('Cancelled'); }
   const mod = e.metaKey || e.ctrlKey, key = e.key.toLowerCase();
   if (mod && key === 'z') { e.preventDefault(); e.shiftKey ? redoOne() : undo(); }
   else if (mod && key === 'c') { e.preventDefault(); copy(); }
